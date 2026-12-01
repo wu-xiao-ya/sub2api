@@ -8,7 +8,7 @@
       <!-- Row 1: platform badge (name bold) -->
       <GroupBadge
         :name="name"
-        :platform="platform"
+        :platform="platform" :upstream-provider="upstreamProvider"
         :subscription-type="subscriptionType"
         :show-rate="false"
         class="groupOptionItemBadge"
@@ -59,10 +59,11 @@
 </template>
 
 <script setup lang="ts">
+import { domesticBrandVisual } from '@/utils/domesticBrandVisuals'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import GroupBadge from './GroupBadge.vue'
-import type { SubscriptionType, GroupPlatform } from '@/types'
+import type { SubscriptionType, GroupPlatform, UpstreamProvider } from '@/types'
 import { useAppStore } from '@/stores/app'
 import { formatPeakRateWindow, serverTimezoneLabel } from '@/utils/peak-rate'
 
@@ -70,6 +71,7 @@ const { t } = useI18n()
 
 interface Props {
   name: string
+  upstreamProvider?: UpstreamProvider
   platform: GroupPlatform
   subscriptionType?: SubscriptionType
   rateMultiplier?: number
@@ -125,6 +127,8 @@ const peakRateTitle = computed(() => {
 
 // Rate pill color matches platform badge color
 const ratePillClass = computed(() => {
+  const brand = domesticBrandVisual(props.platform, props.upstreamProvider)
+  if (brand) return brand.badgeClass
   switch (props.platform) {
     case 'anthropic':
       return 'bg-amber-50 text-amber-700 dark:bg-amber-900/20 dark:text-amber-400'
