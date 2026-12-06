@@ -34,7 +34,7 @@ func TestManualUpstreamRateClearRemovesOnlyExplicitKey(t *testing.T) {
 	snapshot := &service.UpstreamBillingProbeSnapshot{
 		Status: service.UpstreamBillingProbeStatusOK, LastAttemptAt: time.Now().UTC(),
 	}
-	require.NoError(t, repo.UpdateUpstreamBillingProbeSnapshot(ctx, loaded, snapshot, &automatic))
+	require.NoError(t, repo.UpdateUpstreamBillingProbeSnapshot(ctx, loaded, snapshot, &automatic, service.BillingGroupInfo{}))
 	loaded, err = repo.GetByID(ctx, account.ID)
 	require.NoError(t, err)
 	require.Equal(t, fallback, *loaded.RateMultiplier)
@@ -47,7 +47,7 @@ func TestManualUpstreamRateClearRemovesOnlyExplicitKey(t *testing.T) {
 	require.NotContains(t, loaded.Extra, service.UpstreamBillingManualRateExtraKey)
 	require.Contains(t, loaded.Extra, "unrelated_nullable_field")
 	require.Equal(t, fallback, loaded.BillingRateMultiplier())
-	require.NoError(t, repo.UpdateUpstreamBillingProbeSnapshot(ctx, loaded, snapshot, &automatic))
+	require.NoError(t, repo.UpdateUpstreamBillingProbeSnapshot(ctx, loaded, snapshot, &automatic, service.BillingGroupInfo{}))
 	loaded, err = repo.GetByID(ctx, account.ID)
 	require.NoError(t, err)
 	require.Equal(t, automatic, *loaded.RateMultiplier)
