@@ -187,33 +187,35 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 		result.BalanceOverdrafted = !sufficient
 	}
 
-	// Key 已不存在时跳过其自身的额度/限速计数，其余结算项不受影响。
-	if cmd.APIKeyQuotaCost > 0 {
-		exhausted, err := incrementUsageBillingAPIKeyQuota(ctx, tx, cmd.APIKeyID, cmd.APIKeyQuotaCost)
-		if err != nil && !errors.Is(err, service.ErrAPIKeyNotFound) {
-			return err
-		}
-		result.APIKeyQuotaExhausted = exhausted
+	// Member counters are part of this deduplicated transaction. Lock key
+	// rows in the same order as batch settlement.
+	type keyCharge struct {
+		id             int64
+		quotaCost      float64
+		rateLimitCost  float64
+		quotaExhausted *bool
 	}
-
-	if cmd.APIKeyRateLimitCost > 0 {
-		if err := incrementUsageBillingAPIKeyRateLimit(ctx, tx, cmd.APIKeyID, cmd.APIKeyRateLimitCost); err != nil && !errors.Is(err, service.ErrAPIKeyNotFound) {
-			return err
-		}
+	keyCharges := [2]keyCharge{
+		{cmd.APIKeyID, cmd.APIKeyQuotaCost, cmd.APIKeyRateLimitCost, &result.APIKeyQuotaExhausted},
 	}
-
-	// Member accounting belongs to this same deduplicated transaction. It
-	// increments key counters only; the user's wallet/subscription is charged once.
+	keyCount := 1
 	if cmd.RoutedMemberKeyID > 0 && cmd.RoutedMemberKeyID != cmd.APIKeyID {
-		if cmd.RoutedMemberQuotaCost > 0 {
-			exhausted, err := incrementUsageBillingAPIKeyQuota(ctx, tx, cmd.RoutedMemberKeyID, cmd.RoutedMemberQuotaCost)
+		keyCharges[1] = keyCharge{cmd.RoutedMemberKeyID, cmd.RoutedMemberQuotaCost, cmd.RoutedMemberRateLimitCost, &result.RoutedMemberQuotaExhausted}
+		keyCount++
+		if keyCharges[1].id < keyCharges[0].id {
+			keyCharges[0], keyCharges[1] = keyCharges[1], keyCharges[0]
+		}
+	}
+	for _, charge := range keyCharges[:keyCount] {
+		if charge.quotaCost > 0 {
+			exhausted, err := incrementUsageBillingAPIKeyQuota(ctx, tx, charge.id, charge.quotaCost)
 			if err != nil && !errors.Is(err, service.ErrAPIKeyNotFound) {
 				return err
 			}
-			result.RoutedMemberQuotaExhausted = exhausted
+			*charge.quotaExhausted = exhausted
 		}
-		if cmd.RoutedMemberRateLimitCost > 0 {
-			if err := incrementUsageBillingAPIKeyRateLimit(ctx, tx, cmd.RoutedMemberKeyID, cmd.RoutedMemberRateLimitCost); err != nil && !errors.Is(err, service.ErrAPIKeyNotFound) {
+		if charge.rateLimitCost > 0 {
+			if err := incrementUsageBillingAPIKeyRateLimit(ctx, tx, charge.id, charge.rateLimitCost); err != nil && !errors.Is(err, service.ErrAPIKeyNotFound) {
 				return err
 			}
 		}

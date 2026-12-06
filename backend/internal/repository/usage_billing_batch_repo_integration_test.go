@@ -199,6 +199,73 @@ func TestUsageBillingRepositoryApplyBatch_MatchesSequentialApply(t *testing.T) {
 	require.Equal(t, service.StatusAPIKeyQuotaExhausted, batchState.keyAStatus)
 }
 
+func TestUsageBillingRepositoryApplyBatch_RoutedMemberCharges(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := NewUsageBillingRepository(client, integrationDB)
+	f := newBatchBillingFixture(t, client, 20)
+	parent := mustCreateApiKey(t, client, &service.APIKey{
+		UserID: f.userID, Key: "sk-usage-billing-aggregate-" + uuid.NewString(), Name: "aggregate", Quota: 10,
+	})
+
+	cmds := f.commands(uuid.NewString(), []batchBillingStep{
+		{key: 'A', balance: 1, keyQuota: 1, keyRate: 1},
+		{balance: 2, keyQuota: 2, keyRate: 2},
+		{balance: 3, keyQuota: 3, keyRate: 3},
+		{balance: 4, keyQuota: 4, keyRate: 4},
+		{balance: 1, keyQuota: 1, keyRate: 1},
+	})
+	for _, cmd := range cmds[1:] {
+		cmd.APIKeyID = parent.ID
+	}
+	cmds[1].RoutedMemberKeyID, cmds[1].RoutedMemberQuotaCost, cmds[1].RoutedMemberRateLimitCost = f.keyA, 2, 2
+	cmds[2].RoutedMemberKeyID, cmds[2].RoutedMemberQuotaCost, cmds[2].RoutedMemberRateLimitCost = f.keyB, 3, 3
+	cmds[3].RoutedMemberKeyID, cmds[3].RoutedMemberQuotaCost, cmds[3].RoutedMemberRateLimitCost = f.keyA, 4, 4
+	cmds[4].RoutedMemberKeyID, cmds[4].RoutedMemberQuotaCost, cmds[4].RoutedMemberRateLimitCost = parent.ID, 1, 1
+
+	first, err := repo.Apply(ctx, cmds[0])
+	require.NoError(t, err)
+	require.True(t, first.Applied)
+
+	outcomes, err := repo.ApplyBatch(ctx, cmds)
+	require.NoError(t, err)
+	require.Len(t, outcomes, len(cmds))
+	for i, outcome := range outcomes {
+		require.NoError(t, outcome.Err)
+		require.NotNil(t, outcome.Result)
+		require.Equal(t, i > 0, outcome.Result.Applied, "request %d", i)
+		require.Equal(t, i == 3, outcome.Result.RoutedMemberQuotaExhausted, "request %d", i)
+		require.Equal(t, i == 4, outcome.Result.APIKeyQuotaExhausted, "request %d", i)
+	}
+
+	retried, err := repo.ApplyBatch(ctx, cmds)
+	require.NoError(t, err)
+	require.Len(t, retried, len(cmds))
+	for _, outcome := range retried {
+		require.NoError(t, outcome.Err)
+		require.NotNil(t, outcome.Result)
+		require.False(t, outcome.Result.Applied)
+	}
+
+	assertKey := func(id int64, status string, expected float64) {
+		t.Helper()
+		var quotaUsed, usage5h, usage1d, usage7d float64
+		var gotStatus string
+		err := integrationDB.QueryRowContext(ctx,
+			"SELECT quota_used, usage_5h, usage_1d, usage_7d, status FROM api_keys WHERE id = $1", id,
+		).Scan(&quotaUsed, &usage5h, &usage1d, &usage7d, &gotStatus)
+		require.NoError(t, err)
+		require.Equal(t, status, gotStatus)
+		require.Equal(t, []float64{expected, expected, expected, expected}, []float64{quotaUsed, usage5h, usage1d, usage7d})
+	}
+	assertKey(f.keyA, service.StatusAPIKeyQuotaExhausted, 7)
+	assertKey(f.keyB, service.StatusAPIKeyActive, 3)
+	assertKey(parent.ID, service.StatusAPIKeyQuotaExhausted, 10)
+	var balance float64
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT balance FROM users WHERE id = $1", f.userID).Scan(&balance))
+	require.Equal(t, 9.0, balance)
+}
+
 func TestUsageBillingRepositoryApplyBatch_DuplicateAndConflictingRequests(t *testing.T) {
 	ctx := context.Background()
 	client := testEntClient(t)

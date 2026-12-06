@@ -109,7 +109,7 @@ func validateUsageBillingBatch(cmds []*service.UsageBillingCommand) (int64, erro
 		if cmd.RequestID == "" {
 			return 0, service.ErrUsageBillingRequestIDRequired
 		}
-		for _, amount := range []float64{cmd.BalanceCost, cmd.SubscriptionCost, cmd.APIKeyQuotaCost, cmd.APIKeyRateLimitCost, cmd.AccountQuotaCost} {
+		for _, amount := range []float64{cmd.BalanceCost, cmd.SubscriptionCost, cmd.APIKeyQuotaCost, cmd.APIKeyRateLimitCost, cmd.RoutedMemberQuotaCost, cmd.RoutedMemberRateLimitCost, cmd.AccountQuotaCost} {
 			if math.IsNaN(amount) || math.IsInf(amount, 0) {
 				return 0, errUsageBillingBatchNonFiniteAmount
 			}
@@ -298,23 +298,25 @@ type usageBillingAmountGroup struct {
 	indexes []int
 }
 
-func groupUsageBillingAmounts(cmds []*service.UsageBillingCommand, applied []bool, pick func(*service.UsageBillingCommand) (int64, float64, bool)) (map[int64]*usageBillingAmountGroup, []int64) {
+func groupUsageBillingAmounts(cmds []*service.UsageBillingCommand, applied []bool, picks ...func(*service.UsageBillingCommand) (int64, float64, bool)) (map[int64]*usageBillingAmountGroup, []int64) {
 	groups := make(map[int64]*usageBillingAmountGroup)
 	for i, cmd := range cmds {
 		if !applied[i] {
 			continue
 		}
-		id, amount, ok := pick(cmd)
-		if !ok || !(amount > 0) {
-			continue
+		for _, pick := range picks {
+			id, amount, ok := pick(cmd)
+			if !ok || !(amount > 0) {
+				continue
+			}
+			g := groups[id]
+			if g == nil {
+				g = &usageBillingAmountGroup{}
+				groups[id] = g
+			}
+			g.sum = g.sum.Add(usageBillingAmount(amount))
+			g.indexes = append(g.indexes, i)
 		}
-		g := groups[id]
-		if g == nil {
-			g = &usageBillingAmountGroup{}
-			groups[id] = g
-		}
-		g.sum = g.sum.Add(usageBillingAmount(amount))
-		g.indexes = append(g.indexes, i)
 	}
 	ids := make([]int64, 0, len(groups))
 	for id := range groups {
@@ -376,12 +378,22 @@ func applyUsageBillingBatchBalance(ctx context.Context, tx *sql.Tx, userID int64
 }
 
 func applyUsageBillingBatchAPIKeys(ctx context.Context, tx *sql.Tx, cmds []*service.UsageBillingCommand, applied []bool, outcomes []service.UsageBillingBatchOutcome) error {
-	quotaGroups, quotaIDs := groupUsageBillingAmounts(cmds, applied, func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
-		return cmd.APIKeyID, cmd.APIKeyQuotaCost, true
-	})
-	rateGroups, rateIDs := groupUsageBillingAmounts(cmds, applied, func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
-		return cmd.APIKeyID, cmd.APIKeyRateLimitCost, true
-	})
+	quotaGroups, quotaIDs := groupUsageBillingAmounts(cmds, applied,
+		func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
+			return cmd.APIKeyID, cmd.APIKeyQuotaCost, true
+		},
+		func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
+			return cmd.RoutedMemberKeyID, cmd.RoutedMemberQuotaCost, cmd.RoutedMemberKeyID > 0 && cmd.RoutedMemberKeyID != cmd.APIKeyID
+		},
+	)
+	rateGroups, rateIDs := groupUsageBillingAmounts(cmds, applied,
+		func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
+			return cmd.APIKeyID, cmd.APIKeyRateLimitCost, true
+		},
+		func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
+			return cmd.RoutedMemberKeyID, cmd.RoutedMemberRateLimitCost, cmd.RoutedMemberKeyID > 0 && cmd.RoutedMemberKeyID != cmd.APIKeyID
+		},
+	)
 
 	ids := mergeSortedIDs(quotaIDs, rateIDs)
 	for _, id := range ids {
@@ -417,9 +429,17 @@ func applyUsageBillingBatchAPIKeyQuota(ctx context.Context, tx *sql.Tx, apiKeyID
 	running := used.Sub(group.sum)
 	for _, i := range group.indexes {
 		before := running
-		running = running.Add(usageBillingAmount(cmds[i].APIKeyQuotaCost))
-		if running.GreaterThanOrEqual(quota) && before.LessThan(quota) {
-			outcomes[i].Result.APIKeyQuotaExhausted = true
+		cmd := cmds[i]
+		if apiKeyID == cmd.APIKeyID {
+			running = running.Add(usageBillingAmount(cmd.APIKeyQuotaCost))
+			if running.GreaterThanOrEqual(quota) && before.LessThan(quota) {
+				outcomes[i].Result.APIKeyQuotaExhausted = true
+			}
+		} else {
+			running = running.Add(usageBillingAmount(cmd.RoutedMemberQuotaCost))
+			if running.GreaterThanOrEqual(quota) && before.LessThan(quota) {
+				outcomes[i].Result.RoutedMemberQuotaExhausted = true
+			}
 		}
 	}
 	return nil
